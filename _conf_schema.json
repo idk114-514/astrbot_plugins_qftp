@@ -1,0 +1,8 @@
+{
+  "main_folder_path": {
+    "description": "主文件保存目录的绝对路径。",
+    "type": "string",
+    "hint": "请填写服务器上的绝对路径，例如 /home/astrbot/files/。插件将在此目录下创建子文件夹并管理文件。",
+    "default": "/home/"
+  }
+}
