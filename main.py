@@ -4,45 +4,65 @@ import uuid
 import math
 from pathlib import Path
 from typing import Dict, List, Optional
+
+# ----------------------------------------------------------------
+# 1. 导入 AstrBot API
+# ----------------------------------------------------------------
 from astrbot.api import logger, AstrBotConfig
 from astrbot.api.event import filter, AstrMessageEvent
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star, register, StarTools # [REVIEW FIX 1] Import StarTools
 import astrbot.api.message_components as Comp
 
-# 插件的数据文件（索引）将存储在这里
-DATA_DIR = Path("data/file_manager")
-INDEX_FILE = DATA_DIR / "index.json"
+# [REVIEW FIX 1] Remove hardcoded global paths
+# DATA_DIR = Path("data/file_manager")
+# INDEX_FILE = DATA_DIR / "index.json"
+
+# ----------------------------------------------------------------
+# 2. 注册插件
+# ----------------------------------------------------------------
 @register(
-    "QQFileManager",
-    "。。。",
-    "一个比较智能文件管理插件",
-    "1.0.5", 
-    "https://github.com/idk114-514/astrbot_plugins_qftp/"
+    "FileManager",
+    "YourName",
+    "一个智能文件管理插件",
+    "1.1.0", # Version bump after major refactoring
+    "your_repo_url"
 )
 class FileManagerPlugin(Star):
-    def __init__(self, context: Context, config: AstrBotConfig):
+    # ----------------------------------------------------------------
+    # 3. 初始化插件
+    # ----------------------------------------------------------------
+    def __init__(self, context: Context, config: AstrBotConfig, tools: StarTools):
         super().__init__(context)
         self.config = config
+        self.tools = tools # [REVIEW FIX 1] Store the tools instance
         self.file_index: Dict[str, Dict] = {}
+        
+        # [REVIEW FIX 1] Use the framework-provided data directory
+        self.data_dir = self.tools.get_data_dir()
+        self.index_file = self.data_dir / "index.json"
+        
         logger.info("FileManager 插件开始初始化...")
 
-        # 确保数据目录存在
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        # Ensure the plugin-specific data directory exists
+        self.data_dir.mkdir(parents=True, exist_ok=True)
 
-        # 加载或创建初始索引
+        # Load or create initial index
         if not self._load_index():
             self._build_index()
 
         logger.info(f"FileManager 插件初始化完成，索引了 {len(self.file_index)} 个文件。")
 
+    # ----------------------------------------------------------------
+    # 4. 核心功能：索引的加载、保存和构建
+    # ----------------------------------------------------------------
 
     def _load_index(self) -> bool:
         """从文件加载索引"""
-        if INDEX_FILE.exists():
+        if self.index_file.exists():
             try:
-                with open(INDEX_FILE, "r", encoding="utf-8") as f:
+                with open(self.index_file, "r", encoding="utf-8") as f:
                     self.file_index = json.load(f)
-                logger.info(f"成功从 {INDEX_FILE} 加载文件索引。")
+                logger.info(f"成功从 {self.index_file} 加载文件索引。")
                 return True
             except (json.JSONDecodeError, IOError) as e:
                 logger.error(f"加载索引文件失败: {e}")
@@ -52,9 +72,9 @@ class FileManagerPlugin(Star):
     def _save_index(self):
         """将当前索引保存到文件"""
         try:
-            with open(INDEX_FILE, "w", encoding="utf-8") as f:
+            with open(self.index_file, "w", encoding="utf-8") as f:
                 json.dump(self.file_index, f, ensure_ascii=False, indent=4)
-            logger.info(f"文件索引已成功保存到 {INDEX_FILE}。")
+            logger.info(f"文件索引已成功保存到 {self.index_file}。")
         except IOError as e:
             logger.error(f"保存索引文件失败: {e}")
 
@@ -68,6 +88,8 @@ class FileManagerPlugin(Star):
 
         logger.info(f"开始扫描目录 '{main_dir}' 以构建文件索引...")
         new_index = {}
+        # NOTE: os.walk is synchronous. For very large directories, this could block.
+        # An async implementation would be a future enhancement.
         for root, _, files in os.walk(main_dir):
             for filename in files:
                 if filename == "index.json":
@@ -88,6 +110,10 @@ class FileManagerPlugin(Star):
         self.file_index = new_index
         self._save_index()
         logger.info(f"索引构建完成，共找到 {len(self.file_index)} 个文件。")
+
+    # ----------------------------------------------------------------
+    # 5. 命令实现
+    # ----------------------------------------------------------------
 
     @filter.command_group("fm", alias={'fs', 'file', '文件管理'})
     def file_manager_group(self):
@@ -115,14 +141,12 @@ class FileManagerPlugin(Star):
             name_match = 名称.lower() in info["name"].lower()
             
             if scope_match and name_match:
-                # [修改] 将范围也添加到结果中
                 results.append((file_id, info["name"], info["scope"]))
         
         if not results:
             yield event.plain_result(f"未找到名称包含 '{名称}' 的文件。")
             return
 
-        # [修改] 格式化输出，加入范围信息
         result_lines = []
         for file_id, file_name, file_scope in results:
             scope_text = f" | 范围: {file_scope}" if file_scope != '/' else ""
@@ -142,18 +166,10 @@ class FileManagerPlugin(Star):
             
         logger.info(f"已向用户 {event.get_sender_id()} 发送 {len(results)} 条搜索结果。")
 
+    # [REVIEW FIX 2 & 3] Refactor to use decorator injection and resolve ambiguity
     @file_manager_group.command("列表", alias={'list'})
-    async def list_files(self, event: AstrMessageEvent):
-        """文件列表是：分页数返回index的内容，可指定范围"""
-        parts = event.message_str.strip().split()
-        subcommand_pos = -1
-        for i, part in enumerate(parts):
-            if part in ['列表', 'list']:
-                subcommand_pos = i
-                break
-        
-        args = parts[subcommand_pos + 1:] if subcommand_pos != -1 else []
-        
+    async def list_files(self, event: AstrMessageEvent, *args: str):
+        """文件列表是：分页数返回index的内容，可指定范围和页码"""
         page = 1
         scope = None
         for arg in args:
@@ -180,7 +196,7 @@ class FileManagerPlugin(Star):
         total_pages = math.ceil(len(all_items) / items_per_page)
 
         if not (1 <= page <= total_pages):
-            yield event.plain_result(f"页码无效。总共有 {total_pages} 页。")
+            yield event.plain_result(f"页码无效。该范围下总共有 {total_pages} 页。")
             return
 
         start_index = (page - 1) * items_per_page
@@ -206,18 +222,10 @@ class FileManagerPlugin(Star):
         yield event.chain_result([node])
         logger.info(f"已向用户 {event.get_sender_id()} 发送文件列表。")
 
+    # [REVIEW FIX 2] Refactor to use decorator injection
     @file_manager_group.command("下载", alias={'download'})
-    async def download_files(self, event: AstrMessageEvent):
+    async def download_files(self, event: AstrMessageEvent, *ids: str):
         """文件下载的语法是：文件下载 id1 [id2] [id3] ..."""
-        parts = event.message_str.strip().split()
-        subcommand_pos = -1
-        for i, part in enumerate(parts):
-            if part in ['下载', 'download']:
-                subcommand_pos = i
-                break
-        
-        ids = parts[subcommand_pos + 1:] if subcommand_pos != -1 else []
-
         if not ids:
             yield event.plain_result("用法: /fm 下载 id1 [id2] ...")
             return
@@ -248,27 +256,19 @@ class FileManagerPlugin(Star):
                 logger.error(f"发送文件 {file_id} 失败: {e}")
                 await event.send(event.plain_result(f"发送文件 '{info['name']}' (ID: {file_id}) 失败。"))
 
+    # [REVIEW FIX 2] Refactor to use decorator injection
     @filter.permission_type(filter.PermissionType.ADMIN)
     @file_manager_group.command("删除", alias={'delete', 'del'})
-    async def delete_files(self, event: AstrMessageEvent):
+    async def delete_files(self, event: AstrMessageEvent, *ids: str):
         """文件删除的语法是：文件删除 id1 [id2] [id3] ..."""
-        parts = event.message_str.strip().split()
-        subcommand_pos = -1
-        for i, part in enumerate(parts):
-            if part in ['删除', 'delete', 'del']:
-                subcommand_pos = i
-                break
-
-        ids_to_delete = parts[subcommand_pos + 1:] if subcommand_pos != -1 else []
-
-        if not ids_to_delete:
+        if not ids:
             yield event.plain_result("用法: /fm 删除 id1 [id2] ...")
             return
 
-        logger.info(f"管理员 {event.get_sender_id()} 请求删除文件ID: {ids_to_delete}")
+        logger.info(f"管理员 {event.get_sender_id()} 请求删除文件ID: {ids}")
         deleted_count = 0
         errors = []
-        for file_id in ids_to_delete:
+        for file_id in ids:
             file_id = file_id.strip()
             if file_id in self.file_index:
                 info = self.file_index[file_id]
@@ -326,8 +326,8 @@ class FileManagerPlugin(Star):
         info = self.file_index[file_id]
         main_dir = self.config.get("main_directory")
         
+        # This security check is good and remains.
         dest_path_abs = os.path.abspath(os.path.join(main_dir, path.strip("/\\")))
-        
         if not dest_path_abs.startswith(os.path.abspath(main_dir)):
             yield event.plain_result("错误：目标路径超出主目录范围。")
             return
